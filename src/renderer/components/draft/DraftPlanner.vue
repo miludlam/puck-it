@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue';
 import { useContractStore, useFranchiseStore, usePickStore, usePlayerStore, useScoutedPlayerStore } from '@/stores';
 import { NHLReadiness, Pick, ScoutedPlayer } from '@/types';
-import { analyzeRoster, FALLER_MARGIN, planPicks, PickPlan } from '@/utils/draftTargets';
+import { analyzeRoster, FALLER_MARGIN, PIPELINE_TARGET, planPicks, PickPlan } from '@/utils/draftTargets';
 import { rosterAfterDeals } from '@/utils/contracts';
 import { DRAFT_ROUNDS } from '@/utils/draftOrder';
 import LockIcon from '@/components/LockIcon.vue';
@@ -106,13 +106,13 @@ const READINESS_CLASS: Record<NHLReadiness, string> = {
 
         <!-- Roster gaps the targets are weighed against -->
         <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="text-slate-500">Roster gaps:</span>
+            <span class="text-slate-500" title="Picks are weighed against the young pipeline. NHL turnover only counts for Elite/Franchise prospects with a medium or better read.">Pipeline gaps:</span>
             <span
                 v-for="n in positionNeeds"
                 :key="n.position"
                 class="px-2 py-0.5 rounded bg-rose-500/10 border border-rose-500/20 text-rose-300"
-                :title="n.reasons.join('\n')"
-            >{{ n.position }}</span>
+                :title="[...n.reasons, ...(n.turnoverReasons.length ? [`NHL turnover (Elite/Franchise only): ${n.turnoverReasons.join(', ')}`] : [])].join('\n')"
+            >{{ n.position }} {{ n.pipeline }}/{{ PIPELINE_TARGET[n.position] }}</span>
             <span
                 v-for="t in typeNeeds"
                 :key="t.type"

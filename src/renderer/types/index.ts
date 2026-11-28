@@ -165,6 +165,7 @@ export interface IncomingPlayer {
     first_name: string;
     last_name: string;
     position: Position;
+    position2?: Position | null;
     age: number;
     roster_league: League;
     overall: number;
@@ -297,7 +298,8 @@ export interface RetainedSalary {
 
 export type FAStatus = 'RFA' | 'UFA';
 export type ExtensionStatus = 'Negotiating' | 'Offered' | 'Accepted' | 'Declined' | 'Letting go';
-export type FreeAgentStatus = 'Shortlisted' | 'Offered' | 'Accepted' | 'Declined' | 'Signed elsewhere';
+// Pending = an RFA signed our offer sheet and his team has yet to decide; Matched = they kept him
+export type FreeAgentStatus = 'Shortlisted' | 'Offered' | 'Pending' | 'Accepted' | 'Declined' | 'Matched' | 'Signed elsewhere';
 
 // Terms on the table: asked for by the player, or offered by us
 export interface ContractTerms {
@@ -324,6 +326,7 @@ export interface FreeAgent extends ContractTerms {
     first_name: string;
     last_name: string;
     position: Position;
+    position2: Position | null;
     age: number | null;
     overall: number | null;
     potential_level: PotentialLevel | null;
@@ -333,6 +336,7 @@ export interface FreeAgent extends ContractTerms {
     fa_type: FAStatus;
     rights_team: string | null; // RFA's current team, owed offer-sheet compensation
     target_league: LineLeague;  // where they'd play if signed
+    min_aav: number | null;     // lowest AAV they'd take, from the game's interest gauges; null = 90% of the ask
     status: FreeAgentStatus;
     notes: string | null;
     created_at: string;

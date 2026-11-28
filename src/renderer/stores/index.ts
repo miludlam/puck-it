@@ -431,12 +431,14 @@ export const useContractStore = defineStore('contracts', () => {
         await window.db['freeAgent:delete'](id);
         freeAgents.value = freeAgents.value.filter(f => f.id !== id);
     }
-    // Accepted offer: the free agent becomes a rostered player
-    async function signFreeAgent(id: number) {
-        const player = await window.db['freeAgent:sign'](id) as Player;
+    // Accepted offer: the free agent becomes a rostered player. An unmatched offer sheet
+    // also hands the compensation picks over and logs it as a trade, so reload both.
+    async function signFreeAgent(id: number, compensation: { year: number; round: number }[] = []) {
+        const player = await window.db['freeAgent:sign'](id, compensation) as Player;
         freeAgents.value = freeAgents.value.filter(f => f.id !== id);
         const playerStore = usePlayerStore();
         playerStore.players = [...playerStore.players, player];
+        if (compensation.length) await Promise.all([usePickStore().load(), useTradeStore().load()]);
         return player;
     }
 

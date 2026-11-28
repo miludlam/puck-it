@@ -61,7 +61,7 @@ const impact = computed(() => offerImpact({
     currentAav: props.player.aav,
     isNewContract: false,
     rfaCompensation: false,
-    myPicks: [],
+    picks: [],
     myTeam: null,
     draftYear: 0,
 }));

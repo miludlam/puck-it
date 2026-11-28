@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { useCapStore, useContractStore, useFranchiseStore, usePickStore, usePlayerStore } from '@/stores';
-import { Clause, ContractType, FAStatus, FreeAgent, FreeAgentStatus, LineLeague, Position, PotentialChance } from '@/types';
-import { MAX_TERM_FA, offerImpact } from '@/utils/contracts';
-import { groupOf, PLAYER_TYPES, POTENTIAL_TIERS } from '@/utils/draftTargets';
+import { Clause, ContractType, FAStatus, FreeAgent, LineLeague, Position, PotentialChance } from '@/types';
+import { FREE_AGENT_STATUSES, isOfferSheet, MAX_TERM_FA, negotiableFloor, offerImpact, picksAfterPendingSheets, statusBlocked } from '@/utils/contracts';
+import { groupOf, PLAYER_TYPES, POTENTIAL_TIERS, secondaryPositions } from '@/utils/draftTargets';
 import OfferImpact from '@/components/contracts/OfferImpact.vue';
 
 const props = defineProps<{ agent?: FreeAgent }>();
@@ -23,13 +23,13 @@ const chances: PotentialChance[] = ['Exact', 'High', 'Med', 'Low'];
 const contractTypes: ContractType[] = ['1-way', '2-way'];
 const clauses: Clause[] = ['NMC', 'M-NTC', 'NTC'];
 const leagues: LineLeague[] = ['NHL', 'AHL'];
-const STATUSES: FreeAgentStatus[] = ['Shortlisted', 'Offered', 'Accepted', 'Declined', 'Signed elsewhere'];
 
 type Form = Omit<FreeAgent, 'id' | 'created_at'>;
 const form = reactive<Form>({
     first_name: '',
     last_name: '',
     position: 'C',
+    position2: null,
     age: null,
     overall: null,
     potential_level: null,
@@ -39,6 +39,7 @@ const form = reactive<Form>({
     fa_type: 'UFA',
     rights_team: null,
     asking_aav: null,
+    min_aav: null,
     asking_years: null,
     offer_aav: null,
     offer_years: null,
@@ -51,6 +52,9 @@ const form = reactive<Form>({
 });
 
 const group = computed(() => groupOf(form.position));
+watch(() => form.position, () => {
+    if (form.position2 && !secondaryPositions(form.position).includes(form.position2)) form.position2 = null;
+});
 watch(group, () => {
     if (form.potential_level && !POTENTIAL_TIERS[group.value].includes(form.potential_level)) form.potential_level = null;
     if (form.player_type && !PLAYER_TYPES[group.value].includes(form.player_type)) form.player_type = null;
@@ -74,12 +78,14 @@ const impact = computed(() => offerImpact({
     years: num(form.offer_years),
     askingAav: num(form.asking_aav),
     askingYears: num(form.asking_years),
+    minAav: num(form.min_aav),
     league: form.target_league,
     position: form.position,
     startOffset: 0,
     isNewContract: true,
     rfaCompensation: form.fa_type === 'RFA',
-    myPicks: pickStore.owned,
+    picks: picksAfterPendingSheets(pickStore.picks, contractStore.freeAgents, myTeam.value, 2000 + season.value + 1, props.agent?.id),
+    teamName: id => franchiseStore.teams.find(t => t.id === id)?.name ?? id,
     myTeam: myTeam.value,
     draftYear: 2000 + season.value + 1,
 }));
@@ -93,16 +99,19 @@ async function save() {
         age: num(form.age),
         overall: num(form.overall),
         asking_aav: num(form.asking_aav),
+        min_aav: num(form.min_aav),
         asking_years: num(form.asking_years),
         offer_aav: num(form.offer_aav),
         offer_years: num(form.offer_years),
         potential_chance: form.potential_level ? form.potential_chance : null,
         rights_team: form.fa_type === 'RFA' ? form.rights_team : null,
     };
-    if ((payload.status === 'Offered' || payload.status === 'Accepted') && (payload.offer_aav === null || payload.offer_years === null)) {
-        error.value = `An ${payload.status.toLowerCase()} deal needs an AAV and years`;
-        return;
-    }
+    // Switching to or from an RFA with rights moves an accepted deal to or from Pending
+    if (isOfferSheet(payload) && payload.status === 'Accepted') payload.status = 'Pending';
+    if (!isOfferSheet(payload) && payload.status === 'Pending') payload.status = 'Accepted';
+    if (!isOfferSheet(payload) && payload.status === 'Matched') payload.status = 'Signed elsewhere';
+    const blocked = statusBlocked({ ...payload, status: 'Shortlisted' }, payload.status);
+    if (blocked) { error.value = `${payload.status}: ${blocked}`; return; }
     if (props.agent) await contractStore.updateFreeAgent(props.agent.id, payload);
     else await contractStore.addFreeAgent(payload);
     emit('close');
@@ -138,6 +147,13 @@ async function remove() {
                         <label class="block text-xs text-slate-400 mb-1">Position</label>
                         <select v-model="form.position" :class="inputClass">
                             <option v-for="p in positions" :key="p" :value="p">{{ p }}</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs text-slate-400 mb-1">Second Position</label>
+                        <select v-model="form.position2" :class="inputClass" :disabled="!secondaryPositions(form.position).length">
+                            <option :value="null">-</option>
+                            <option v-for="p in secondaryPositions(form.position)" :key="p" :value="p">{{ p }}</option>
                         </select>
                     </div>
                     <div>
@@ -206,6 +222,17 @@ async function remove() {
                         <label class="block text-xs text-slate-400 mb-1">Years wanted</label>
                         <input v-model.number="form.asking_years" type="number" min="1" :max="MAX_TERM_FA" :class="inputClass" />
                     </div>
+                    <div>
+                        <label class="block text-xs text-slate-400 mb-1" title="The lowest AAV the interest gauges suggest he'd still take. Blank = 90% of the ask.">Lowest offer ($M)</label>
+                        <input
+                            v-model.number="form.min_aav"
+                            type="number"
+                            min="0"
+                            step="0.025"
+                            :placeholder="typeof form.asking_aav === 'number' ? negotiableFloor(form.asking_aav).toFixed(3) : ''"
+                            :class="inputClass"
+                        />
+                    </div>
                 </div>
             </div>
 
@@ -237,7 +264,12 @@ async function remove() {
                     <div>
                         <label class="block text-xs text-slate-400 mb-1">Decision</label>
                         <select v-model="form.status" :class="inputClass">
-                            <option v-for="s in STATUSES" :key="s" :value="s">{{ s }}</option>
+                            <option
+                                v-for="s in FREE_AGENT_STATUSES"
+                                :key="s"
+                                :value="s"
+                                :disabled="(s === 'Accepted' && isOfferSheet(form)) || ((s === 'Pending' || s === 'Matched') && !isOfferSheet(form))"
+                            >{{ s }}</option>
                         </select>
                     </div>
                 </div>

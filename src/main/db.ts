@@ -22,6 +22,10 @@ const MIGRATIONS: (() => void)[] = [
         min_salary        REAL DEFAULT NULL,
         buried_exemption  REAL DEFAULT NULL
     )`),
+    // 7: the lowest AAV a free agent would take, read off the game's interest gauges
+    () => db.exec("ALTER TABLE free_agents ADD COLUMN min_aav REAL DEFAULT NULL"),
+    // 8: free agents' second position, carried onto the roster when signed
+    () => db.exec("ALTER TABLE free_agents ADD COLUMN position2 TEXT DEFAULT NULL"),
 ];
 export const SCHEMA_VERSION = MIGRATIONS.length;
 export const LATEST_GAME = 27; // new franchises start on this edition
@@ -901,8 +905,8 @@ function getAllFreeAgents() {
 }
 
 const FREE_AGENT_DEFAULTS = {
-    age: null, overall: null, potential_level: null, potential_chance: null, player_type: null,
-    role: null, fa_type: 'UFA', rights_team: null, asking_aav: null, asking_years: null,
+    position2: null, age: null, overall: null, potential_level: null, potential_chance: null, player_type: null,
+    role: null, fa_type: 'UFA', rights_team: null, asking_aav: null, asking_years: null, min_aav: null,
     offer_aav: null, offer_years: null, offer_type: null, offer_clause: null,
     target_league: 'NHL', status: 'Shortlisted', notes: null,
 };
@@ -910,12 +914,12 @@ const FREE_AGENT_DEFAULTS = {
 function addFreeAgent(agent: Record<string, unknown>) {
     const result = db.prepare(`
         INSERT INTO free_agents (
-            first_name, last_name, position, age, overall, potential_level, potential_chance,
-            player_type, role, fa_type, rights_team, asking_aav, asking_years, offer_aav,
+            first_name, last_name, position, position2, age, overall, potential_level, potential_chance,
+            player_type, role, fa_type, rights_team, asking_aav, asking_years, min_aav, offer_aav,
             offer_years, offer_type, offer_clause, target_league, status, notes
         ) VALUES (
-            @first_name, @last_name, @position, @age, @overall, @potential_level, @potential_chance,
-            @player_type, @role, @fa_type, @rights_team, @asking_aav, @asking_years, @offer_aav,
+            @first_name, @last_name, @position, @position2, @age, @overall, @potential_level, @potential_chance,
+            @player_type, @role, @fa_type, @rights_team, @asking_aav, @asking_years, @min_aav, @offer_aav,
             @offer_years, @offer_type, @offer_clause, @target_league, @status, @notes
         )
     `).run({ ...FREE_AGENT_DEFAULTS, ...agent });
@@ -935,17 +939,42 @@ function deleteFreeAgent(id: number) {
     return { success: true };
 }
 
-// An accepted offer: the free agent joins the roster on the offered terms
-function signFreeAgent(id: number) {
+// A player as they were when they changed teams, for the trade log
+const tradeSnapshot = (p: Record<string, unknown>) => ({
+    first_name: p.first_name, last_name: p.last_name, position: p.position, position2: p.position2,
+    age: p.age, roster_league: p.roster_league, overall: p.overall,
+    potential_level: p.potential_level, potential_chance: p.potential_chance, player_type: p.player_type,
+    aav: p.aav, years_remaining: p.years_remaining, contract_type: p.contract_type, clause: p.clause,
+});
+
+// An accepted offer: the free agent joins the roster on the offered terms. An RFA's offer
+// sheet also hands `compensation` (our own picks) to his old team, logged as a trade.
+function signFreeAgent(id: number, compensation: { year: number; round: number }[] = []) {
     const fa = db.prepare('SELECT * FROM free_agents WHERE id = ?').get(id) as Record<string, any> | undefined;
     if (!fa || fa.offer_aav === null || fa.offer_years === null) throw new Error('No offer to sign');
-    let player: unknown;
+    const offerSheet = fa.fa_type === 'RFA' && fa.rights_team;
+    const franchise = getFranchise() as { team_id: string | null; season: number };
+    const me = franchise.team_id;
+    if (offerSheet && compensation.length && !me) throw new Error('Set your team before signing an offer sheet');
+    let player: Record<string, unknown> = {};
     const tx = db.transaction(() => {
+        // Offer sheets can only use our own picks, so each must still be ours and unused
+        const picks = compensation.map(({ year, round }) => {
+            const yy = year % 100;
+            const pick = db.prepare(
+                'SELECT * FROM picks WHERE year IN (?, ?) AND round = ? AND original_owner = ?'
+            ).get(yy, 2000 + yy, round, me) as Record<string, any> | undefined;
+            if (!pick || pick.current_owner !== me || pick.drafted_player_id !== null)
+                throw new Error(`You don't own your ${2000 + yy} round ${round} pick`);
+            return pick;
+        });
+
         player = addPlayer({
             ...INCOMING_PLAYER_DEFAULTS,
             first_name: fa.first_name,
             last_name: fa.last_name,
             position: fa.position,
+            position2: fa.position2 ?? null,
             age: fa.age ?? 25,
             roster_league: fa.target_league,
             overall: fa.overall ?? 70,
@@ -958,7 +987,22 @@ function signFreeAgent(id: number) {
             contract_type: fa.offer_type,
             clause: fa.offer_clause,
             notes: fa.notes,
-        });
+        }) as Record<string, unknown>;
+
+        if (offerSheet && picks.length) {
+            for (const pick of picks)
+                db.prepare('UPDATE picks SET current_owner = ?, projected_pick = NULL, locked = 0 WHERE id = ?')
+                    .run(fa.rights_team, pick.id);
+            const assets = [
+                { direction: 'in', kind: 'player', player: tradeSnapshot(player) },
+                ...picks.map(p => ({
+                    direction: 'out', kind: 'pick', year: p.year, round: p.round,
+                    original_owner: p.original_owner, from_owner: me, to_owner: fa.rights_team,
+                })),
+            ];
+            db.prepare('INSERT INTO trades (season, partner, assets, notes) VALUES (?, ?, ?, ?)')
+                .run(franchise.season, fa.rights_team, JSON.stringify(assets), 'Offer sheet compensation (not matched)');
+        }
         db.prepare('DELETE FROM free_agents WHERE id = ?').run(id);
     });
     tx();
@@ -1007,20 +1051,13 @@ function executeTrade(trade: {
     const total = trade.outPlayerIds.length + trade.outPickIds.length + trade.inPlayers.length + trade.inPicks.length;
     if (!total) throw new Error('A trade needs at least one asset');
 
-    const snapshot = (p: Record<string, unknown>) => ({
-        first_name: p.first_name, last_name: p.last_name, position: p.position, position2: p.position2,
-        age: p.age, roster_league: p.roster_league, overall: p.overall,
-        potential_level: p.potential_level, potential_chance: p.potential_chance, player_type: p.player_type,
-        aav: p.aav, years_remaining: p.years_remaining, contract_type: p.contract_type, clause: p.clause,
-    });
-
     return db.transaction(() => {
         const assets: Record<string, unknown>[] = [];
 
         for (const id of trade.outPlayerIds) {
             const player = db.prepare('SELECT * FROM players WHERE id = ?').get(id) as Record<string, unknown> | undefined;
             if (!player) throw new Error(`Player ${id} not found`);
-            assets.push({ direction: 'out', kind: 'player', player: snapshot(player) });
+            assets.push({ direction: 'out', kind: 'player', player: tradeSnapshot(player) });
             db.prepare('DELETE FROM players WHERE id = ?').run(id);
         }
 
@@ -1038,7 +1075,7 @@ function executeTrade(trade: {
 
         for (const incoming of trade.inPlayers) {
             const player = addPlayer({ ...INCOMING_PLAYER_DEFAULTS, ...incoming });
-            assets.push({ direction: 'in', kind: 'player', player: snapshot(player) });
+            assets.push({ direction: 'in', kind: 'player', player: tradeSnapshot(player) });
         }
 
         for (const { year, round, original_owner } of trade.inPicks) {
@@ -1197,5 +1234,5 @@ export const dbHandlers: Record<string, (...args: any[]) => unknown> = {
     'freeAgent:add': (_: null, agent: Record<string, unknown>) => addFreeAgent(agent),
     'freeAgent:update': (_: null, id: number, agent: Record<string, unknown>) => updateFreeAgent(id, agent),
     'freeAgent:delete': (_: null, id: number) => deleteFreeAgent(id),
-    'freeAgent:sign': (_: null, id: number) => signFreeAgent(id),
+    'freeAgent:sign': (_: null, id: number, compensation?: { year: number; round: number }[]) => signFreeAgent(id, compensation),
 }

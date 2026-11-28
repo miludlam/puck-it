@@ -1,4 +1,4 @@
-import { Extension, FAStatus, FreeAgent, League, Pick, Player, Position } from '@/types';
+import { Extension, FAStatus, FreeAgent, FreeAgentStatus, League, Pick, Player, Position } from '@/types';
 import { ahlCapExemption, CAP_CEILING, formatCap, MAX_CONTRACTS, MAX_ROSTER, minSalary } from '@/utils/league';
 import { NHL_SLOTS } from '@/utils/tradeBlock';
 
@@ -13,6 +13,25 @@ export function capCharge(league: League, aav: number, season?: number): number 
     if (league === 'NHL') return aav;
     if (league === 'AHL') return Math.max(0, aav - ahlCapExemption(season));
     return 0; // ITS players aren't on the cap
+}
+
+// RFAs with a team holding their rights sign offer sheets, which that team can match
+export const isOfferSheet = (fa: { fa_type: FAStatus; rights_team: string | null }) => fa.fa_type === 'RFA' && !!fa.rights_team;
+// Signed by the player: accepted, or an offer sheet awaiting a match (planned for as ours)
+export const isAgreed = (fa: FreeAgent) => fa.status === 'Accepted' || fa.status === 'Pending';
+
+export const FREE_AGENT_STATUSES: FreeAgentStatus[] = ['Shortlisted', 'Offered', 'Pending', 'Accepted', 'Declined', 'Matched', 'Signed elsewhere'];
+// Why a status can't be picked, or null. Offer sheets go Pending (his team can still match)
+// rather than straight to Accepted; anything past Shortlisted needs terms on the table.
+// (Spelled out: the draft `Pick` type shadows TypeScript's Pick utility here.)
+export function statusBlocked(fa: { fa_type: FAStatus; rights_team: string | null; offer_aav: number | null; offer_years: number | null; status: FreeAgentStatus }, status: FreeAgentStatus): string | null {
+    if (status === fa.status) return null;
+    const sheet = isOfferSheet(fa);
+    if ((status === 'Pending' || status === 'Matched') && !sheet) return 'Only for RFA offer sheets';
+    if (status === 'Accepted' && sheet) return 'Offer sheets go to Pending until his team decides';
+    if (['Offered', 'Pending', 'Accepted'].includes(status) && (fa.offer_aav === null || fa.offer_years === null))
+        return 'Needs an offer AAV and years';
+    return null;
 }
 
 export const seasonLabel = (season: number) => `${season}/${String(season + 1).slice(-2)}`;
@@ -38,13 +57,13 @@ export function rosterAfterDeals(players: Player[], extensions: Extension[], fre
         return ext ? { ...p, years_remaining: Math.max(0, p.years_remaining) + ext.offer_years! } : p;
     });
     const signings = freeAgents
-        .filter(fa => fa.status === 'Accepted' && fa.offer_aav !== null && fa.offer_years !== null)
+        .filter(fa => isAgreed(fa) && fa.offer_aav !== null && fa.offer_years !== null)
         .map((fa): Player => ({
             id: -fa.id, // never collides with a rostered player
             first_name: fa.first_name,
             last_name: fa.last_name,
             position: fa.position,
-            position2: null,
+            position2: fa.position2,
             age: fa.age ?? 25,
             roster_league: fa.target_league,
             junior_league: null,
@@ -151,7 +170,7 @@ export function capOutlook(input: OutlookInput): OutlookYear[] {
             if (fa.offer_aav === null || fa.offer_years === null || fa.id === input.excludeFreeAgentId) continue;
             if (i >= fa.offer_years) continue;
             const charge = capCharge(fa.target_league, fa.offer_aav, y.season);
-            if (fa.status === 'Accepted') { y.extensions += charge; y.contracts++; }
+            if (isAgreed(fa)) { y.extensions += charge; y.contracts++; }
             else if (fa.status === 'Offered') y.pending += charge;
         }
 
@@ -165,19 +184,94 @@ export function capOutlook(input: OutlookInput): OutlookYear[] {
 }
 
 // Offer-sheet compensation for signing another team's RFA, by the offer's average value
-// (total ÷ the lesser of term and 5). 2025-26 NHL thresholds; the game may differ.
+// (total ÷ the lesser of term and 5). The game's thresholds; "current year" is the next draft.
 const OFFER_SHEET_TIERS: { upTo: number; rounds: number[] }[] = [
-    { upTo: 1.573909, rounds: [] },
-    { upTo: 2.384773, rounds: [3] },
-    { upTo: 4.769548, rounds: [2] },
-    { upTo: 7.154320, rounds: [1, 3] },
-    { upTo: 9.539095, rounds: [1, 2, 3] },
-    { upTo: 11.923867, rounds: [1, 1, 2, 3] },
-    { upTo: Infinity, rounds: [1, 1, 1, 1] },
+    { upTo: 1.539, rounds: [] },
+    { upTo: 2.333, rounds: [3] },
+    { upTo: 4.667, rounds: [2] },
+    { upTo: 7.001, rounds: [1, 3] },
+    { upTo: 9.335, rounds: [1, 2, 3] },
+    { upTo: 11.668, rounds: [1, 1, 2, 3] },  // this year's 1st, 2nd, 3rd and next year's 1st
+    { upTo: Infinity, rounds: [1, 1, 1, 1] }, // the next four 1sts (offers top out at $20.300M)
 ];
-export const offerSheetValue = (aav: number, years: number) => (aav * years) / Math.min(years, 5);
+// Rounded to the thousand, like contracts, so an offer right on a threshold lands in its tier
+export const offerSheetValue = (aav: number, years: number) => Math.round((aav * years) / Math.min(years, 5) * 1000) / 1000;
 export const offerSheetCompensation = (aav: number, years: number) =>
     OFFER_SHEET_TIERS.find(t => offerSheetValue(aav, years) <= t.upTo)!.rounds;
+
+// Without a known floor, offers under 90% of the ask are assumed refused
+export const NEGOTIABLE_SHARE = 0.9;
+export const negotiableFloor = (askingAav: number) => Math.ceil(askingAav * NEGOTIABLE_SHARE * 1000) / 1000;
+
+export interface NegotiatedTerms { aav: number; years: number; rounds: number[] }
+
+/**
+ * The cheapest offer-sheet tier reachable by talking the AAV down no further than
+ * `floorAav`, or by cutting a term over five years to five (the value divides by at most
+ * five). Null when nothing cheaper is in reach.
+ */
+export function cheaperOfferSheet(aav: number, years: number, floorAav: number): NegotiatedTerms | null {
+    const current = OFFER_SHEET_TIERS.findIndex(t => offerSheetValue(aav, years) <= t.upTo);
+    const terms = years > 5 ? [years, 5] : [years]; // keep the term if that's enough
+    for (let i = 0; i < current; i++) {
+        for (const y of terms) {
+            const maxAav = Math.floor(OFFER_SHEET_TIERS[i].upTo * Math.min(y, 5) / y * 1000) / 1000;
+            if (maxAav >= Math.min(floorAav, aav)) return { aav: Math.min(aav, maxAav), years: y, rounds: OFFER_SHEET_TIERS[i].rounds };
+        }
+    }
+    return null;
+}
+
+export interface CompensationPick {
+    year: number;          // 4-digit draft year
+    round: number;
+    owned: boolean;        // still ours (offer sheets must use our own original picks)
+    holder: string | null; // team holding it when it's not ours; null if not on record
+}
+
+/**
+ * The picks an offer sheet hands over. Multiple 1sts come from consecutive drafts. `picks`
+ * is every pick on record, so a missing one shows who to trade with to get it back.
+ */
+export function offerSheetPicks(aav: number, years: number, picks: Pick[], myTeam: string | null, draftYear: number): CompensationPick[] {
+    const normalize = (y: number) => y < 100 ? 2000 + y : y;
+    const seen: Record<number, number> = {};
+    return offerSheetCompensation(aav, years).map(round => {
+        const year = draftYear + (seen[round] ?? 0);
+        seen[round] = (seen[round] ?? 0) + 1;
+        const pick = picks.find(p => normalize(p.year) === year && p.round === round && p.original_owner === myTeam);
+        const owned = !!pick && pick.current_owner === myTeam;
+        return { year, round, owned, holder: owned ? null : pick?.current_owner ?? null };
+    });
+}
+
+/**
+ * Picks on record with those owed by pending offer sheets moved to the team holding the
+ * player's rights, so another offer sheet can't count on them. `excludeId` skips one agent.
+ */
+export function picksAfterPendingSheets(picks: Pick[], freeAgents: FreeAgent[], myTeam: string | null, draftYear: number, excludeId?: number): Pick[] {
+    let result = picks;
+    for (const fa of freeAgents) {
+        if (fa.status !== 'Pending' || !isOfferSheet(fa) || fa.offer_aav === null || fa.offer_years === null || fa.id === excludeId) continue;
+        const owed = offerSheetPicks(fa.offer_aav, fa.offer_years, result, myTeam, draftYear).filter(c => c.owned);
+        const normalize = (y: number) => y < 100 ? 2000 + y : y;
+        result = result.map(p => p.original_owner === myTeam && owed.some(c => c.year === normalize(p.year) && c.round === p.round)
+            ? { ...p, current_owner: fa.rights_team! } : p);
+    }
+    return result;
+}
+
+// "At $6.250M–$7.001M (82–92% of the ask)", or "At ≤$2.333M (91% of the ask)" with no
+// floor below it; "over 5 years" when the term has to come down
+export function negotiatedLabel(t: NegotiatedTerms, years: number, askingAav: number | null, floorAav?: number): string {
+    const low = floorAav !== undefined && floorAav < t.aav ? floorAav : null;
+    const pct = (v: number) => askingAav ? Math.round(v / askingAav * 100) : 0;
+    const range = low !== null ? `${formatCap(low)}–${formatCap(t.aav)}` : `≤${formatCap(t.aav)}`;
+    const share = askingAav ? ` (${low !== null ? `${pct(low)}–` : ''}${pct(t.aav)}% of the ask)` : '';
+    return `At ${range}${t.years !== years ? ` over ${t.years} years` : ''}${share}`;
+}
+
+export const pickLabel = (p: { year: number; round: number }) => `${p.year} ${roundLabel(p.round)}`;
 
 export type ImpactTone = 'good' | 'warn' | 'bad' | 'info';
 export interface ImpactNote { tone: ImpactTone; text: string }
@@ -187,13 +281,15 @@ export interface OfferImpactInput extends OutlookInput {
     years: number | null;
     askingAav: number | null;
     askingYears: number | null;
+    minAav?: number | null;     // lowest they'd take, if known (free agents)
     league: League;
     position: Position;
     startOffset: number;        // seasons until the deal starts (extensions start after the current one)
     currentAav?: number;        // extensions: what they make now
     isNewContract: boolean;     // free agents add a contract and a roster spot
     rfaCompensation: boolean;   // signing another team's RFA
-    myPicks: Pick[];            // picks we hold
+    picks: Pick[];              // every pick on record, to check offer-sheet compensation
+    teamName?: (id: string) => string;
     myTeam: string | null;
     draftYear: number;          // next draft (4-digit)
 }
@@ -212,8 +308,10 @@ export function offerImpact(input: OfferImpactInput): ImpactNote[] {
     if (input.askingAav) {
         const pct = Math.round((aav / input.askingAav) * 100);
         if (pct >= 100) notes.push({ tone: 'good', text: `Meets the ask (${formatCap(input.askingAav)})` });
-        else if (pct >= 90) notes.push({ tone: 'warn', text: `${pct}% of the ask (${formatCap(input.askingAav)}) — may need a bump` });
-        else notes.push({ tone: 'bad', text: `Only ${pct}% of the ask (${formatCap(input.askingAav)}) — likely refused` });
+        else if (input.minAav != null ? aav >= input.minAav : pct >= NEGOTIABLE_SHARE * 100) {
+            notes.push({ tone: 'warn', text: `${pct}% of the ask (${formatCap(input.askingAav)}) — may need a bump` });
+        }
+        else notes.push({ tone: 'bad', text: `Only ${pct}% of the ask (${formatCap(input.askingAav)})${input.minAav != null ? `, under his ${formatCap(input.minAav)} lowest` : ''} — likely refused` });
     }
     if (input.askingYears && input.askingYears !== years) {
         notes.push({ tone: 'warn', text: `Wants ${input.askingYears} year${input.askingYears === 1 ? '' : 's'}, offer is ${years}` });
@@ -277,24 +375,22 @@ export function offerImpact(input: OfferImpactInput): ImpactNote[] {
 
     // Offer sheets cost picks — they must be your own, from the next drafts
     if (input.rfaCompensation) {
-        const rounds = offerSheetCompensation(aav, years);
-        if (!rounds.length) {
+        const comp = offerSheetPicks(aav, years, input.picks, input.myTeam, input.draftYear);
+        if (!comp.length) {
             notes.push({ tone: 'good', text: 'Offer sheet: no compensation at this value' });
         } else {
-            const own = (year: number, round: number) => input.myPicks.some(p =>
-                (p.year < 100 ? 2000 + p.year : p.year) === year && p.round === round && p.original_owner === input.myTeam && p.current_owner === input.myTeam);
-            const missing: string[] = [];
-            const seen: Record<number, number> = {};
-            for (const r of rounds) {
-                const year = input.draftYear + (seen[r] ?? 0); // multiple 1sts come from consecutive drafts
-                seen[r] = (seen[r] ?? 0) + 1;
-                if (!own(year, r)) missing.push(`${year} ${roundLabel(r)}`);
-            }
-            const list = rounds.map(roundLabel).join(' + ');
+            const missing = comp.filter(c => !c.owned)
+                .map(c => `${pickLabel(c)}${c.holder ? ` (held by ${input.teamName?.(c.holder) ?? c.holder})` : ''}`);
+            const list = comp.map(c => roundLabel(c.round)).join(' + ');
             const value = formatCap(offerSheetValue(aav, years));
             notes.push(missing.length
-                ? { tone: 'bad', text: `Offer sheet costs ${list} (at ${value}) — you don't own your ${missing.join(', ')}` }
+                ? { tone: 'bad', text: `Offer sheet costs ${list} (at ${value}) — you don't own your ${missing.join(', ')}. Trade it back, or trade for his rights instead` }
                 : { tone: 'warn', text: `Offer sheet costs your ${list} (at ${value})` });
+
+            // A little lower (within reach of the ask) may drop a tier
+            const floor = input.minAav ?? (input.askingAav ? negotiableFloor(input.askingAav) : aav);
+            const cheaper = cheaperOfferSheet(aav, years, floor);
+            if (cheaper) notes.push({ tone: 'info', text: `${negotiatedLabel(cheaper, years, input.askingAav, floor)} drops it to ${cheaper.rounds.length ? cheaper.rounds.map(roundLabel).join(' + ') : 'no compensation'}` });
         }
     }
 

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { useScoutedPlayerStore, useScoutStore } from '@/stores';
 import { Position, ScoutedPlayer, SHORTLIST_MAX } from '@/types';
+import { secondaryPositions } from '@/utils/draftTargets';
 
 // Quick add to a scout's shortlist. Creates a board prospect with just the identity
 // fields; everything else is refined later on the Board.
@@ -21,6 +22,7 @@ const blank = () => ({
     first_name: '',
     last_name: '',
     position: null as Position | null,
+    position2: null as Position | null,
     age: 17 as number | null, // typical draft-eligible age
     cs_rank: null as number | null,
 });
@@ -30,8 +32,13 @@ const form = reactive({
     first_name: props.player?.first_name ?? '',
     last_name: props.player?.last_name ?? '',
     position: props.player?.position ?? null as Position | null,
+    position2: props.player?.position2 ?? null as Position | null,
     age: props.player?.age ?? 17 as number | null,
     cs_rank: props.player?.cs_rank ?? null as number | null,
+});
+
+watch(() => form.position, () => {
+    if (form.position2 && !secondaryPositions(form.position).includes(form.position2)) form.position2 = null;
 });
 
 const error = ref<string | null>(null);
@@ -65,6 +72,7 @@ async function save(addAnother = false) {
         first_name: form.first_name.trim(),
         last_name: form.last_name.trim(),
         position: form.position,
+        position2: form.position2,
         age: numberOrNull(form.age),
         cs_rank: numberOrNull(form.cs_rank),
         junior_league: league ?? scoutStore.regionOf(form.scout_id),
@@ -129,6 +137,13 @@ async function removeFromShortlist() {
                     <select v-model="form.position" :class="inputClass">
                         <option :value="null" disabled>—</option>
                         <option v-for="p in positions" :key="p" :value="p">{{ p }}</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="block text-xs text-slate-400 mb-1">Second Position</label>
+                    <select v-model="form.position2" :class="inputClass" :disabled="!secondaryPositions(form.position).length">
+                        <option :value="null">-</option>
+                        <option v-for="p in secondaryPositions(form.position)" :key="p" :value="p">{{ p }}</option>
                     </select>
                 </div>
                 <div>

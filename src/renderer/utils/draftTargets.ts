@@ -16,6 +16,10 @@ export const positionBadge = (position: Position | null) =>
 
 const POSITIONS: Position[] =['C', 'LW', 'RW', 'LD', 'RD', 'G'];
 
+// A second position stays in the same group (forward or defence); goalies have none
+export const secondaryPositions = (position: Position | null): Position[] =>
+    !position || groupOf(position) === 'G' ? [] : POSITIONS.filter(p => p !== position && groupOf(p) === groupOf(position));
+
 // Potential tiers per position group, best first. The player forms, filters and sorting all use these.
 export const POTENTIAL_TIERS: Record<Group, PotentialLevel[]> = {
     FWD: ['Franchise', 'Elite', 'Top 6', 'Top 9', 'Bottom 6', 'AHL Top 6', 'AHL Bottom 6', 'AHL 4th Line', 'AHL Extra', 'AHL Other'],
@@ -65,11 +69,13 @@ const AGING_AGE = 30;
 
 export interface PositionNeed {
     position: Position;
-    score: number;      // 0 = covered; higher = bigger gap
+    score: number;      // pipeline gap: 0 = covered; higher = thinner pipeline
     aging: number;      // NHL players 30+
     expiring: number;   // NHL players with ≤ 1 year left
     pipeline: number;   // young players with NHL-calibre potential
-    reasons: string[];
+    reasons: string[];  // why the pipeline is thin
+    turnover: number;   // NHL players aging or expiring, counted once each
+    turnoverReasons: string[];
 }
 
 export interface TypeNeed {
@@ -87,7 +93,7 @@ export interface RosterNeeds {
 
 const playsPosition = (p: Player, position: Position) => p.position === position || p.position2 === position;
 
-/** Where the organization is thin: position depth, aging NHL players, expiring deals, type mix */
+/** Where the organization is thin: the young pipeline by position, NHL turnover, type mix */
 export function analyzeRoster(players: Player[]): RosterNeeds {
     const positions = {} as Record<Position, PositionNeed>;
     for (const position of POSITIONS) {
@@ -95,19 +101,28 @@ export function analyzeRoster(players: Player[]): RosterNeeds {
         const nhl = players.filter(p => p.roster_league === 'NHL' && p.position === position);
         const aging = nhl.filter(p => p.age >= AGING_AGE).length;
         const expiring = nhl.filter(p => p.years_remaining <= 1).length;
-        const pipeline = players.filter(p =>
+        const young = players.filter(p =>
             playsPosition(p, position) && p.age <= PIPELINE_AGE && isNhlPotential(group, p.potential_level)
-        ).length;
-        const pipelineGap = Math.max(0, PIPELINE_TARGET[position] - pipeline);
+        );
+        const pipeline = young.length;
+        // A shaky read only half-fills a spot: depth is the sum of each prospect's chance
+        const depth = young.reduce((sum, p) => sum + (p.potential_chance ? CHANCE_FACTOR[p.potential_chance] : CHANCE_FACTOR.Med), 0);
+        const pipelineGap = Math.max(0, PIPELINE_TARGET[position] - depth);
+        const shaky = young.filter(p => p.potential_chance === 'Low').length;
         // Aging and expiring overlap often, so count the turnover risk once per player
-        const atRisk = nhl.filter(p => p.age >= AGING_AGE || p.years_remaining <= 1).length;
+        const turnover = nhl.filter(p => p.age >= AGING_AGE || p.years_remaining <= 1).length;
 
         const reasons: string[] = [];
-        if (pipelineGap) reasons.push(`${pipeline} young ${position} with NHL potential (want ${PIPELINE_TARGET[position]})`);
-        if (aging) reasons.push(`${aging} NHL ${position} aged ${AGING_AGE}+`);
-        if (expiring) reasons.push(`${expiring} NHL ${position} expiring`);
+        if (pipelineGap >= 0.25) {
+            reasons.push(`${pipeline} young ${position} with NHL potential${shaky ? ` (${shaky} low chance)` : ''}, want ${PIPELINE_TARGET[position]}`);
+        }
+        const turnoverReasons: string[] = [];
+        if (aging) turnoverReasons.push(`${aging} NHL ${position} aged ${AGING_AGE}+`);
+        if (expiring) turnoverReasons.push(`${expiring} NHL ${position} expiring`);
 
-        positions[position] = { position, score: pipelineGap + atRisk * 0.5, aging, expiring, pipeline, reasons };
+        positions[position] = {
+            position, score: pipelineGap >= 0.25 ? pipelineGap : 0, aging, expiring, pipeline, reasons, turnover, turnoverReasons,
+        };
     }
 
     // Type mix across the organization's non-veteran players in each group
@@ -141,6 +156,12 @@ export interface PickPlan {
 // Ranked within this many spots before a pick, a prospect may still fall to it
 export const FALLER_MARGIN = 5;
 const TARGETS_PER_PICK = 3;
+
+// Franchise/Elite with at least a medium read: the only prospects drafted with NHL gaps in mind
+const IMPACT_CHANCES: PotentialChance[] = ['Exact', 'High', 'Med'];
+const isImpactProspect = (p: ScoutedPlayer) =>
+    (p.potential_level === 'Franchise' || p.potential_level === 'Elite')
+    && !!p.potential_chance && IMPACT_CHANCES.includes(p.potential_chance);
 
 function prospectValue(p: ScoutedPlayer, draftSize: number): number {
     if (p.position && p.potential_level) return potentialValue(p.position, p.potential_level, p.potential_chance);
@@ -179,12 +200,18 @@ export function planPicks(
             const value = prospectValue(p, draftSize);
             const reasons: string[] = [];
 
+            // Picks fill the pipeline. Only a likely Elite/Franchise talent is worth drafting
+            // with the NHL group's turnover in mind.
             let fit = 0;
             if (p.position) {
                 const need = needs.positions[p.position];
                 if (need.score > 0) {
                     fit += 0.6 * (need.score / maxPositionNeed);
-                    reasons.push(`${p.position} need: ${need.reasons.join(', ')}`);
+                    reasons.push(`${p.position} pipeline: ${need.reasons.join(', ')}`);
+                }
+                if (need.turnover > 0 && isImpactProspect(p)) {
+                    fit += 0.3 * Math.min(1, need.turnover / 2);
+                    reasons.push(`${p.potential_level} potential could replace NHL turnover: ${need.turnoverReasons.join(', ')}`);
                 }
             }
             const typeNeed = p.player_type && needs.types.find(t => t.type === p.player_type && p.position && t.group === groupOf(p.position));

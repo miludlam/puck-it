@@ -5,7 +5,7 @@ import {
     Clause, ContractType, IncomingPlayer, League, Pick, Player, PlayerType, Position,
     PotentialChance, PotentialLevel,
 } from '@/types';
-import { groupOf, POTENTIAL_TIERS } from '@/utils/draftTargets';
+import { groupOf, POTENTIAL_TIERS, secondaryPositions } from '@/utils/draftTargets';
 import { formatCap, MAX_CONTRACTS, MAX_EXEMPT_CONTRACTS } from '@/utils/league';
 import { evaluateTradeBlock } from '@/utils/tradeBlock';
 import { assessRoster } from '@/utils/rosterCore';
@@ -111,7 +111,8 @@ const outPlayers = computed(() => playerStore.players.filter(p => outPlayerIds.v
 const outPicks = computed(() => myPicks.value.filter(p => outPickIds.value.has(p.id)));
 
 /* ---------- Receiving ---------- */
-type IncomingRow = Omit<IncomingPlayer, 'potential_level' | 'potential_chance' | 'player_type'> & {
+type IncomingRow = Omit<IncomingPlayer, 'position2' | 'potential_level' | 'potential_chance' | 'player_type'> & {
+    position2: Position | null;
     potential_level: PotentialLevel | '';
     potential_chance: PotentialChance | '';
     player_type: PlayerType | '';
@@ -119,7 +120,7 @@ type IncomingRow = Omit<IncomingPlayer, 'potential_level' | 'potential_chance' |
 const inPlayers = ref<IncomingRow[]>([]);
 function addInPlayer() {
     inPlayers.value.push({
-        first_name: '', last_name: '', position: 'C', age: 25, roster_league: 'NHL', overall: 75,
+        first_name: '', last_name: '', position: 'C', position2: null, age: 25, roster_league: 'NHL', overall: 75,
         aav: 1, years_remaining: 1, potential_level: '', potential_chance: '', player_type: '',
         contract_type: '1-way', clause: null,
     });
@@ -254,6 +255,7 @@ async function execute() {
             inPlayers: inPlayers.value.map(p => {
                 const player: IncomingPlayer = {
                     first_name: p.first_name.trim(), last_name: p.last_name.trim(), position: p.position,
+                    position2: secondaryPositions(p.position).includes(p.position2!) ? p.position2 : null,
                     age: Number(p.age), roster_league: p.roster_league, overall: Number(p.overall),
                     aav: Number(p.aav) || 0, years_remaining: Number(p.years_remaining) || 0,
                     contract_type: p.contract_type ?? null, clause: p.clause ?? null,
@@ -465,8 +467,17 @@ const teamName = (id: string) => franchiseStore.teams.find(t => t.id === id)?.na
                             <div class="flex flex-wrap gap-1.5">
                                 <input v-model="p.first_name" placeholder="First" :class="[inputClass, 'w-24']" />
                                 <input v-model="p.last_name" placeholder="Last" :class="[inputClass, 'w-28']" />
-                                <select v-model="p.position" :class="[inputClass, 'w-16']" @change="p.potential_level = ''; p.player_type = ''">
+                                <select v-model="p.position" :class="[inputClass, 'w-16']" @change="p.potential_level = ''; p.player_type = ''; p.position2 = null">
                                     <option v-for="pos in positions" :key="pos" :value="pos">{{ pos }}</option>
+                                </select>
+                                <select
+                                    v-model="p.position2"
+                                    :class="[inputClass, 'w-16']"
+                                    :disabled="!secondaryPositions(p.position).length"
+                                    title="Second position"
+                                >
+                                    <option :value="null">2nd</option>
+                                    <option v-for="pos in secondaryPositions(p.position)" :key="pos" :value="pos">{{ pos }}</option>
                                 </select>
                                 <select v-model="p.roster_league" :class="[inputClass, 'w-16']" title="Where they'll play">
                                     <option v-for="l in leagues" :key="l" :value="l">{{ l }}</option>
