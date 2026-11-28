@@ -91,8 +91,8 @@ async function save() {
                         />
                     </div>
                     <p v-if="seasonsAdvanced" class="col-span-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-200/90">
-                        Advancing {{ seasonsAdvanced === 1 ? 'a season' : `${seasonsAdvanced} seasons` }} counts every contract down
-                        {{ seasonsAdvanced === 1 ? 'a year' : `${seasonsAdvanced} years` }}<template v-if="extensionsStarting">
+                        Advancing {{ seasonsAdvanced === 1 ? 'a season' : `${seasonsAdvanced} seasons` }} ages every player and counts
+                        every contract down {{ seasonsAdvanced === 1 ? 'a year' : `${seasonsAdvanced} years` }}<template v-if="extensionsStarting">,
                         and starts {{ extensionsStarting }} agreed extension{{ extensionsStarting === 1 ? '' : 's' }}</template>.
                     </p>
                 </div>
