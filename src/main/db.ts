@@ -485,7 +485,7 @@ function updateFranchise(teamID: string, season: number) {
             .run(teamID, season);
         // Moving the season forward runs the rollover once per season passed
         if (typeof previous === 'number') {
-            for (let s = previous; s < season; s++) rollOverContracts();
+            for (let s = previous; s < season; s++) rollOverSeason();
         }
     })();
 
@@ -513,9 +513,10 @@ function renameFranchise(name: string | null) {
     return getFranchise();
 }
 
-// A season has passed: every contract counts down a year, and accepted extensions whose
-// old deal has now run out become the player's contract
-function rollOverContracts() {
+// A season has passed: every player is a year older, every contract counts down a year, and
+// accepted extensions whose old deal has now run out become the player's contract
+function rollOverSeason() {
+    db.prepare('UPDATE players SET age = age + 1').run();
     db.prepare('UPDATE players SET years_remaining = years_remaining - 1 WHERE years_remaining > 0').run();
     const starting = db.prepare(`
         SELECT e.player_id FROM extensions e JOIN players p ON p.id = e.player_id
@@ -533,7 +534,7 @@ function advanceSeason() {
     db.transaction(() => {
         db.prepare('UPDATE franchise SET season = ? WHERE id = 1')
             .run(newSeason);
-        rollOverContracts();
+        rollOverSeason();
     })();
 
     // Generate picks for the newly available year
